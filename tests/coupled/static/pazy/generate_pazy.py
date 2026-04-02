@@ -6,7 +6,6 @@ def generate_pazy(u_inf, case_name, output_folder='/output/', cases_folder='', *
     # u_inf = 60
     alpha_deg = kwargs.get('alpha', 0.)
     rho = 1.225
-    num_modes = 16
     gravity_on = kwargs.get('gravity_on', True)
     symmetry_condition = kwargs.get('symmetry_condition', False)
     gust_vanes = kwargs.get('gust_vanes', False)
@@ -17,7 +16,6 @@ def generate_pazy(u_inf, case_name, output_folder='/output/', cases_folder='', *
     M = kwargs.get('M', 4)
     N = kwargs.get('N', 32)
     M_star_fact = kwargs.get('Ms', 10)
-    flag_multiple_mstar_input = kwargs.get('test_multiple_inputs', False)
 
     # SHARPy nonlinear reference solution
     ws = wings.PazyControlSurface(M=M,
@@ -218,11 +216,14 @@ def set_final_settings(ws, dynamic = False, surface_m=8, output_folder='/output/
                                              surface_m,
                                              False,
                                              symmetry_condition)
-        ws.config['DynamicCoupled']['postprocessors'].append('WriteVariablesTime')
+        ws.config['DynamicCoupled']['postprocessors'] = ['WriteVariablesTime']
         ws.config['DynamicCoupled']['postprocessors_settings']['WriteVariablesTime'] = {
             'vel_field_variables': ['uind'],
             'vel_field_points': np.array([-1.25, 0.0, 0.25 ]),
+            'cleanup_old_solution': 'on',
                                         }
+        ws.config['SHARPy']['flow'].remove('AerogridPlot')
+        ws.config['SHARPy']['flow'].remove('BeamPlot')
     ws.config.write()
 
     sharpy.sharpy_main.main(['', ws.route + ws.case_name + '.sharpy'])
