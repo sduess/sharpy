@@ -1,7 +1,6 @@
 import numpy as np
 import sharpy.utils.generator_interface as generator_interface
 import sharpy.utils.settings as settings
-import sharpy.utils.cout_utils as cout
 import sharpy.utils.algebra as algebra
 from sharpy.aero.models.aerogrid import generate_strip
 
@@ -11,10 +10,19 @@ class GustVanes(generator_interface.BaseGenerator):
     """
     ``GustVanes`` generator.
 
-    This generator sets up a specified number of gust vanes that are oscillated by a previous defined signal. These oscillating
-    gust vanes generate a gust as done in wind tunnel experiments. For each vane a new aerogrid surface including a wake is 
-    generated in the ``Aerogrid`` solver. 
- 
+    This generator sets up a specified number of gust vanes that are oscillated by a previously defined
+    deflection signal. These oscillating gust vanes reproduce the gust generation mechanism used in wind
+    tunnel experiments. For each vane, a new aerogrid surface including a wake is added to the
+    ``Aerogrid`` solver.
+
+    No structure is assigned to a gust vane surface as vanes are assumed rigid and their structural state
+    is of no interest. A sufficient wake length (``M_star`` in ``vane_parameters``) is required to avoid
+    numerical issues caused by the interaction of the wing wake with the gust vane wakes, particularly
+    near their tips.
+
+    The generator is activated at runtime by the ``Aerogrid`` solver. It is called once per time step
+    via ``generate_zeta``, which updates the panel coordinates and velocities of the vane surfaces.
+
     """
     generator_id = 'GustVanes'
     generator_classification = 'runtime'
@@ -30,15 +38,19 @@ class GustVanes(generator_interface.BaseGenerator):
 
     settings_types['streamwise_position'] = 'list(float)'
     settings_default['streamwise_position'] = [-2.]
-    settings_description['streamwise_position'] = 'List of streamwise coordinaten of each gust vane leading edge'
+    settings_description['streamwise_position'] = 'List of streamwise coordinates of each gust vane leading edge'
 
     settings_types['vertical_position'] = 'list(float)'
     settings_default['vertical_position'] = [-2.]
-    settings_description['vertical_position'] = 'List of vertical coordinaten of each gust vane leading edge'
+    settings_description['vertical_position'] = 'List of vertical coordinates of each gust vane leading edge'
 
     settings_types['vane_parameters'] = 'list(dict)'
     settings_default['vane_parameters'] = [{'M': 4,'N': 20, 'M_star': 40, 'span': 10., 'chord': 0.1,}]
-    settings_description['vane_parameters'] = 'Dictionary of parameters to specify the gust vane geometry and its position '
+    settings_description['vane_parameters'] = ('List of dicts, one per vane, each containing: '
+                                               '``M`` (chordwise panels), ``N`` (spanwise panels), '
+                                               '``M_star`` (wake panels), ``span`` [m], ``chord`` [m], '
+                                               'and ``control_surface_deflection_generator_settings`` '
+                                               '(dict with keys ``dt`` and ``deflection_file``).')
 
     settings_types['symmetry_condition'] = 'bool'
     settings_default['symmetry_condition'] = False
@@ -48,9 +60,9 @@ class GustVanes(generator_interface.BaseGenerator):
     settings_default['vertical'] = False
     settings_description['vertical'] = 'If ``True``, gust vanes are oriented vertically.'
 
-    settings_types['1-cosine_discretisation'] = 'bool'
-    settings_default['1-cosine_discretisation'] = False
-    settings_description['1-cosine_discretisation'] = 'If ``True``, gust vanes are discretised in a 1-cosine shape in spanwise direction.'
+    settings_types['one_minus_cosine_discretisation'] = 'bool'
+    settings_default['one_minus_cosine_discretisation'] = False
+    settings_description['one_minus_cosine_discretisation'] = 'If ``True``, gust vanes are discretised in a 1-cosine shape in spanwise direction.'
 
     settings_types['consider_zeta_dot'] = 'bool'
     settings_default['consider_zeta_dot'] = False
@@ -58,7 +70,9 @@ class GustVanes(generator_interface.BaseGenerator):
 
     settings_types['wingtip_refinement_panels'] = 'int'
     settings_default['wingtip_refinement_panels'] = 3
-    settings_description['wingtip_refinement_panels'] = 'Number of panels to refine wingtip discretisation for roll-up improvements'
+    settings_description['wingtip_refinement_panels'] = ('Number of panels used to subdivide the outermost spanwise panel '
+                                                         'at each wingtip to reduce wake roll-up instabilities. '
+                                                         'Set to ``0`` to disable refinement.')
 
 
     def __init__(self):
@@ -70,26 +84,40 @@ class GustVanes(generator_interface.BaseGenerator):
         self.y_coord = []
 
     def initialise(self, in_dict, **kwargs):
+        """
+        Parse and validate settings, then set up the generator state.
+
+        Args:
+            in_dict (dict): Settings dictionary. Must contain all required keys
+                defined in ``settings_types``. Each entry in ``vane_parameters``
+                must include ``control_surface_deflection_generator_settings``.
+        """
         self.settings = in_dict
         settings.to_custom_types(self.settings, self.settings_types, self.settings_default, no_ctype=True,
                                  options=self.settings_options)
         self.n_vanes = self.settings['n_vanes']
-        self.vane_info = self.settings['vane_parameters']     
-        
+        self.vane_info = self.settings['vane_parameters']
+
         self.set_default_vane_settings()
-        self.init_control_surfaces()      
-        self.get_y_coordinates()       
+        self.init_control_surfaces()
+        self.get_y_coordinates()
         self.get_dimensions()
 
     def get_y_coordinates(self):
+        """
+        Compute spanwise node positions for each vane and store in ``self.y_coord``.
 
+        For linear discretisation, nodes are evenly spaced from ``span/2`` to
+        ``-span/2`` (or ``0`` with symmetry). Wingtip refinement is applied afterwards if enabled.
+        """
         for ivane in range(self.n_vanes):
-            if self.settings['1-cosine_discretisation']:
-                # TODO: discretisation in case for symmetry condition
-                domain = np.linspace(0, 1, self.vane_info[ivane]['N']+1)
-                y_coord = 0.5*(1.0 - np.cos(domain*np.pi))
-                y_coord = (y_coord * self.vane_info[ivane]['span']) \
-                    - self.vane_info[ivane]['span']/2*int(not self.settings["symmetry_condition"])
+            if self.settings['one_minus_cosine_discretisation']:
+                N, span = self.vane_info[ivane]['N'], self.vane_info[ivane]['span']
+                # Full 1-cosine: fine at both tips, coarse in middle.
+                # With symmetry: second half only (domain 1->0.5), fine at tip, coarse at y=0.
+                domain = np.linspace(1, 0.5, N+1) if self.settings['symmetry_condition'] \
+                    else np.linspace(0, 1, N+1)
+                y_coord = 0.5*(1.0 - np.cos(domain*np.pi)) * span - span/2
                 self.y_coord.append(y_coord)
             else:
                 # Starts at y = 0 if symmetry condition is enforced
@@ -103,9 +131,14 @@ class GustVanes(generator_interface.BaseGenerator):
 
     def refine_wingtip_discretisation(self, ivane):
         """
-            Refines the spanwise grid discretisation at the wingtip. The wingtip panel is split 
-            into a specified number of uniform panels to avoid instabilities in the wake roll-up
-            process of the gust vanes.
+        Refine the spanwise grid at the wingtip of vane ``ivane``.
+
+        The outermost panel is subdivided into ``wingtip_refinement_panels + 1``
+        uniform sub-panels. This reduces wake roll-up instabilities that can
+        occur when the tip panel is too coarse relative to the inner panels.
+
+        Args:
+            ivane (int): Index of the vane to refine.
         """
         delta_y_refined = (self.y_coord[ivane][1] - self.y_coord[ivane][0])\
              / (self.settings['wingtip_refinement_panels'] + 1)
@@ -120,32 +153,37 @@ class GustVanes(generator_interface.BaseGenerator):
 
 
     def set_default_vane_settings(self):
-        # TODO: Find better solution, especially for beam_psi
-        for ivane in range(self.n_vanes):  
-            self.vane_info[ivane]['sweep'] = 0    
-            self.vane_info[ivane]['twist'] = 0   
-            self.vane_info[ivane]['eaxis'] = 0    
-            self.vane_info[ivane]['airfoil'] = 0  
-            self.vane_info[ivane]['beam_coord'] = [self.settings['streamwise_position'][ivane],
-                                                    0.,
-                                                    self.settings['vertical_position'][ivane],]    
-            
-            if not self.settings['vertical']:
-                beam_cab = np.zeros((3,3))
-                beam_cab[0,1] = 1.  
-                beam_cab[1,0] = 1.
-                beam_cab[2,2] = 1.  
-                self.vane_info[ivane]['beam_psi'] = algebra.rotation2crv(beam_cab)
-            else:
-                self.vane_info[ivane]['beam_psi'] = np.array([1.209199576156145373, -1.20919957615615, 1.20919957615615])
+        """
+        Populate each vane's parameter dict with aerodynamic and structural defaults.
 
-            self.vane_info[ivane]['psi_dot'] = [0.,0.,0.]
-            self.vane_info[ivane]['pos_dot'] = [0.,0.,0.]
-            self.vane_info[ivane]['cga'] = np.eye(3)
-            self.vane_info[ivane]['M_distribution'] = 'uniform'
+        Sets geometry defaults (zero sweep, twist, elastic axis offset) and the
+        beam orientation (``beam_psi``) required by ``generate_strip``. Horizontal
+        vanes have their span along the y-axis; vertical vanes along z. The
+        ``beam_coord`` origin is set to the leading-edge position from the
+        ``streamwise_position`` and ``vertical_position`` settings.
+        """
+        beam_cab = np.array([[0, -1, 0], [0, 0, -1], [1, 0, 0]]) if self.settings['vertical'] \
+            else np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+        defaults = {
+            'sweep': 0, 'twist': 0, 'eaxis': 0, 'airfoil': 0,
+            'beam_psi': algebra.rotation2crv(beam_cab),
+            'psi_dot': [0., 0., 0.],
+            'pos_dot': [0., 0., 0.],
+            'cga': np.eye(3),
+            'M_distribution': 'uniform',
+        }
+        for ivane in range(self.n_vanes):
+            self.vane_info[ivane].update(defaults)
+            self.vane_info[ivane]['beam_coord'] = [self.settings['streamwise_position'][ivane],
+                                                   0.,
+                                                   self.settings['vertical_position'][ivane]]
 
 
     def get_dimensions(self):
+        """
+        Store chordwise and spanwise panel counts in ``self.dimensions`` and
+        ``self.dimensions_star`` including a possible wingtip refinement.
+        """
         self.dimensions = np.zeros((self.n_vanes, 2), dtype=int)
         self.dimensions_star = self.dimensions.copy()
         for ivane in range(self.n_vanes):
@@ -153,22 +191,56 @@ class GustVanes(generator_interface.BaseGenerator):
             self.dimensions_star[ivane, :] = [self.vane_info[ivane]['M_star'],  self.dimensions[ivane, 1]]
 
     def init_control_surfaces(self):
-        for ivane in range(self.n_vanes):    
-            self.vane_info[ivane]['control_surface'] ={'control_surface_type': 'dynamic',
-                                 'hinge_coords': 0.25,                # TODO: specify by input
-                                 'chord': self.vane_info[ivane]['M'], # whole wing is control surface
-                                 'deflection':0,
-                                 'deflection_dot': 0}
+        """
+        Initialise a ``DynamicControlSurface`` generator for each vane.
+
+        Each vane uses its entire chord as a control surface rotating about the
+        quarter-chord hinge. The deflection time series is loaded from the file
+        specified in ``control_surface_deflection_generator_settings`` inside
+        each vane's parameter dict.
+
+        Raises:
+            ValueError: If ``control_surface_deflection_generator_settings`` is
+                missing from a vane's parameter dict.
+        """
+        for ivane in range(self.n_vanes):
+            self.vane_info[ivane]['control_surface'] = {
+                'control_surface_type': 'dynamic',
+                'hinge_coords': 0.25,
+                'chord': self.vane_info[ivane]['M'],
+                'deflection': 0,
+                'deflection_dot': 0,
+            }
             self.cs_generators.append(generator_interface.generator_from_string('DynamicControlSurface')())
             try:
                 self.cs_generators[ivane].initialise(
                     self.vane_info[ivane]['control_surface_deflection_generator_settings']
-                    )
-            except KeyError:
-                cout.cout_wrap('Error, unable to locate a settings dictionary for gust vane '
-                                '{:g}'.format(ivane), 4)
+                )
+            except KeyError as e:
+                raise ValueError(
+                    f'vane_parameters[{ivane}] is missing required key: {e}. '
+                    f'Provide control_surface_deflection_generator_settings with '
+                    f'keys "dt" and "deflection_file".'
+                ) from e
 
     def generate_zeta(self, iteration, aero_tstep, airfoil_db, freestream_dir = np.array([1., 0., 0.])):
+        """
+        Compute and assign panel coordinates ``zeta`` and velocities ``zeta_dot``
+        for all vane surfaces in ``aero_tstep``.
+
+        Vane surfaces occupy the last ``n_vanes`` slots of ``aero_tstep.zeta``.
+        Each spanwise strip is generated by ``generate_strip`` after updating the
+        beam origin to the current node position. The control surface deflection
+        is updated at every iteration except the first (``iteration == 0``).
+
+        Args:
+            iteration (int): Current time step index.
+            aero_tstep: Aerodynamic time step object whose ``zeta`` and
+                ``zeta_dot`` arrays are updated in place.
+            airfoil_db: Airfoil database passed through to ``generate_strip``.
+            freestream_dir (np.ndarray): Unit vector of the freestream direction.
+                Defaults to ``[1, 0, 0]``.
+        """
         if iteration > 0:
             self.update_cs_deflection_and_rate(iteration)
         for ivane in range(self.n_vanes):
@@ -189,6 +261,16 @@ class GustVanes(generator_interface.BaseGenerator):
                                             calculate_zeta_dot=self.settings['consider_zeta_dot']))
 
     def update_cs_deflection_and_rate(self, iteration):
+        """
+        Update the control surface deflection and deflection rate for all vanes.
+
+        Reads the deflection and its time derivative at ``iteration`` from each
+        vane's ``DynamicControlSurface`` generator and writes them into the
+        vane's ``control_surface`` dict. This dict is used by ``generate_strip``.
+
+        Args:
+            iteration (int): Current time step index.
+        """
         for ivane in range(self.n_vanes):
             self.vane_info[ivane]['control_surface']['deflection'], self.vane_info[ivane]['control_surface']['deflection_dot'] = \
                                     self.cs_generators[ivane]({'it': iteration})
