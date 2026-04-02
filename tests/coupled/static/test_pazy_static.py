@@ -53,13 +53,11 @@ class TestPazyCoupled(unittest.TestCase):
         self.output_folder = self.cases_folder
 
     def tearDown(self):
-        cases_folder = self.route_test_dir + '/pazy/cases/'
+        import shutil
+        if os.path.isdir(self.cases_folder):
+            shutil.rmtree(self.cases_folder)
 
-        if os.path.isdir(cases_folder):
-            import shutil
-            shutil.rmtree(cases_folder)
-
-class TestPazyCoupledStatic(TestPazyCoupled, unittest.TestCase):
+class TestPazyCoupledStatic(TestPazyCoupled):
     """
     Test Pazy wing static coupled case and compare against a benchmark result.
 

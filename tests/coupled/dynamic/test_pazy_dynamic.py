@@ -3,7 +3,7 @@ import numpy as np
 import os
 from tests.coupled.static.test_pazy_static import TestPazyCoupled
 
-class TestPazyCoupledDynamic(TestPazyCoupled, unittest.TestCase):
+class TestPazyCoupledDynamic(TestPazyCoupled):
     """
     Test Pazy wing dynamic coupled case with a free wake convection scheme by compparing wing root loads and 
     moments after 2 timesteps with the reference case produced with SHARPy v2.0 for backward compability.
